@@ -11,7 +11,8 @@ import {
   formatReleaseDate,
   missingMetrics,
   computeParetoIds,
-  linkifyModelsInText
+  linkifyModelsInText,
+  searchModels
 } from '../utils/chartFilters';
 import {
   initialCamera,
@@ -71,6 +72,7 @@ const updatedAtLabel = computed(() => {
 const searchQuery = ref('');
 const searchOpen = ref(false);
 const searchInput = ref(null);
+const searchResultsList = ref(null);
 const chatMessages = ref([]);
 const chatLoading = ref(false);
 const chatError = ref('');
@@ -242,23 +244,20 @@ async function handleSearchKey(event) {
 }
 
 const searchData = ref(data.models);
-const searchResults = computed(() => {
-  // Split names at letter/number boundaries too: deep4.1 -> deep + 4.1.
-  const words = searchQuery.value.normalize('NFKC').toLowerCase().match(/\p{L}+|\d+(?:\.\d+)*/gu) || [];
-  if (!words.length) return [];
-  return searchData.value.filter(model => words.every(word =>
-    `${model.name} ${model.creator}`.normalize('NFKC').toLowerCase().includes(word)
-  ));
-});
+const searchResults = computed(() => searchModels(searchData.value, searchQuery.value));
 
 const activeResult = ref(-1);
-watch(searchResults, results => {
+watch(searchResults, async results => {
   if (!searchQuery.value.trim()) {
     activeResult.value = -1;
     return;
   }
   const firstPlottable = results.findIndex(canPlot);
   activeResult.value = firstPlottable >= 0 ? firstPlottable : results.length;
+  await nextTick();
+  if (searchResultsList.value) {
+    searchResultsList.value.scrollTop = 0;
+  }
 });
 
 async function handleResultKey(event) {
@@ -1095,7 +1094,7 @@ onBeforeUnmount(() => {
           <p class="search-help">↑↓ Select · Enter Locate/Ask · Tab Ask AI · Esc Close</p>
           <button v-if="chatMessages.length" type="button" class="clear-chat-btn" @click="clearChat">Clear chat</button>
         </div>
-        <div v-if="searchQuery.trim()" class="search-results" aria-live="polite">
+        <div v-if="searchQuery.trim()" ref="searchResultsList" class="search-results" aria-live="polite">
           <p class="search-summary">{{ searchResults.length ? `${searchResults.length} models found` : 'No matching models · Press Enter to ask AI' }}</p>
           <ul id="model-search-results">
             <li v-for="(model, index) in searchResults" :key="model.id">

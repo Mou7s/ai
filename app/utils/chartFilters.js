@@ -45,9 +45,14 @@ export const formatMetric = (value, digits = 2, prefix = '', suffix = '') =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0
     ? `${prefix}${value.toFixed(digits)}${suffix}` : '—';
 
+function parseReleaseTimestamp(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value)) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 export const formatReleaseDate = value =>
-  typeof value === 'string' && /^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value) && Number.isFinite(Date.parse(value))
-    ? value.slice(0, 10) : '—';
+  parseReleaseTimestamp(value) !== null ? value.slice(0, 10) : '—';
 
 export const missingMetrics = model => [
   ['intelligence', 'intelligence'], ['cost', 'cost'], ['timeSeconds', 'time']
@@ -133,4 +138,36 @@ export function linkifyModelsInText(text, plottableModels) {
     segments.push({ type: 'text', text: text.slice(lastIndex) });
   }
   return segments.length ? segments : [{ type: 'text', text }];
+}
+
+/**
+ * Filter models by normalized query tokens and sort locatable models first,
+ * ordered by newest release date (with higher intelligence breaking same-day ties).
+ */
+export function searchModels(models, query) {
+  if (!Array.isArray(models) || typeof query !== 'string') return [];
+  // Split names at letter/number boundaries too: deep4.1 -> deep + 4.1.
+  const words = query.normalize('NFKC').toLowerCase().match(/\p{L}+|\d+(?:\.\d+)*/gu) || [];
+  if (!words.length) return [];
+
+  const matches = models.filter(model => {
+    if (!model || typeof model !== 'object') return false;
+    const haystack = `${model.name ?? ''} ${model.creator ?? ''}`.normalize('NFKC').toLowerCase();
+    return words.every(word => haystack.includes(word));
+  });
+
+  return matches.sort((a, b) => {
+    const plotDiff = Number(canPlot(b)) - Number(canPlot(a));
+    if (plotDiff !== 0) return plotDiff;
+
+    const dateA = parseReleaseTimestamp(a.releaseDate) ?? Number.NEGATIVE_INFINITY;
+    const dateB = parseReleaseTimestamp(b.releaseDate) ?? Number.NEGATIVE_INFINITY;
+    if (dateA !== dateB) return dateB > dateA ? 1 : -1;
+
+    const intelA = typeof a.intelligence === 'number' && Number.isFinite(a.intelligence) ? a.intelligence : Number.NEGATIVE_INFINITY;
+    const intelB = typeof b.intelligence === 'number' && Number.isFinite(b.intelligence) ? b.intelligence : Number.NEGATIVE_INFINITY;
+    if (intelA !== intelB) return intelB > intelA ? 1 : -1;
+
+    return 0;
+  });
 }

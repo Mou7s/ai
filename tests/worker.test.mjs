@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker, { refresh } from '../worker/index.mjs';
 import { extract } from '../lib/model-data.mjs';
-import { computeParetoIds, linkifyModelsInText } from '../app/utils/chartFilters.js';
+import { computeParetoIds, linkifyModelsInText, searchModels } from '../app/utils/chartFilters.js';
 
 test('API serves stored snapshot and falls back when KV is unavailable', async () => {
   const request = new Request('https://example.com/api/data');
@@ -140,4 +140,26 @@ test('linkifyModelsInText turns mentioned plottable models into interactive toke
   assert.equal(modelTokens.length, 2);
   assert.equal(modelTokens[0].model.id, '1');
   assert.equal(modelTokens[1].model.id, '2');
+});
+
+test('searchModels places plottable models before unplottable ones and sorts by releaseDate desc', () => {
+  const catalog = [
+    { id: 'gray-newest', name: 'Qwen Next Preview', creator: 'Alibaba', intelligence: null, cost: null, timeSeconds: null, releaseDate: '2026-10-01' },
+    { id: 'plot-older', name: 'Qwen 3.5 Mini', creator: 'Alibaba', intelligence: 12, cost: 0.5, timeSeconds: 20, releaseDate: '2026-08-01' },
+    { id: 'gray-missing-date', name: 'Qwen Legacy', creator: 'Alibaba', intelligence: null, cost: 1, timeSeconds: 10, releaseDate: null },
+    { id: 'plot-same-low', name: 'Qwen 3.8 Low', creator: 'Alibaba', intelligence: 15, cost: 1, timeSeconds: 30, releaseDate: '2026-09-01' },
+    { id: 'plot-same-high', name: 'Qwen 3.8 Xhigh', creator: 'Alibaba', intelligence: 25, cost: 2, timeSeconds: 40, releaseDate: '2026-09-01' },
+    { id: 'gray-older', name: 'Qwen 2.5 Turbo', creator: 'Alibaba', intelligence: null, cost: null, timeSeconds: null, releaseDate: '2025-11-18' },
+    { id: 'other-vendor', name: 'DeepSeek 4.1', creator: 'DeepSeek', intelligence: 30, cost: 1.5, timeSeconds: 25, releaseDate: '2026-09-10' }
+  ];
+
+  const qwenResults = searchModels(catalog, 'qwen');
+  assert.deepEqual(
+    qwenResults.map(m => m.id),
+    ['plot-same-high', 'plot-same-low', 'plot-older', 'gray-newest', 'gray-older', 'gray-missing-date']
+  );
+
+  // Letter/number boundary matching still works.
+  assert.deepEqual(searchModels(catalog, 'deep4.1').map(m => m.id), ['other-vendor']);
+  assert.deepEqual(searchModels(catalog, '   '), []);
 });
