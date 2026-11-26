@@ -1,3 +1,3 @@
 <template>
-  <ModelChart />
+  <NuxtPage />
 </template>

@@ -1,0 +1,26 @@
+{
+  "name": "AI Model 3D Benchmark",
+  "short_name": "AI Benchmark 3D",
+  "description": "Interactive 3D benchmark comparing LLM intelligence, cost per task, and speed along the Pareto frontier.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "420x420",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon.ico",
+      "sizes": "16x16 32x32",
+      "type": "image/x-icon"
+    }
+  ]
+}

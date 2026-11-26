@@ -1,6 +1,4 @@
 <script setup>
-import Plotly from 'plotly.js-dist-min';
-import fallbackData from '../../src/data.json';
 import { onMounted, onBeforeUnmount, nextTick, ref, computed, watch } from 'vue';
 import {
   getStoredHiddenIds,
@@ -24,8 +22,18 @@ import {
   orthoUp,
   interpolateCamera
 } from '../utils/chartCamera';
+import { SITE_ORIGIN, formatUtcTimestamp } from '../utils/seoData';
 
-let data = fallbackData;
+const props = defineProps({
+  initialView: { type: String, default: '4' },
+  initialPareto: { type: Boolean, default: false },
+  initialWeights: { type: String, default: 'all' },
+  embedMode: { type: Boolean, default: false },
+  showScrollCta: { type: Boolean, default: true }
+});
+
+let Plotly = null;
+let data = { retrievedAt: null, models: [] };
 let themeMedia = null;
 
 function palette() {
@@ -61,13 +69,8 @@ async function applySystemTheme() {
 
 const chart = ref(null);
 const failed = ref(false);
-const updatedAt = ref(data.retrievedAt);
-const updatedAtLabel = computed(() => {
-  const date = new Date(updatedAt.value);
-  return Number.isFinite(date.getTime())
-    ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(date)
-    : 'Unknown';
-});
+const updatedAt = ref(null);
+const updatedAtLabel = computed(() => formatUtcTimestamp(updatedAt.value));
 
 const searchQuery = ref('');
 const searchOpen = ref(false);
@@ -80,20 +83,24 @@ const chatThread = ref(null);
 let chatAbort = null;
 let searchReturnFocus = null;
 
-const weightsFilter = ref('all'); // 'all' | 'open' | 'proprietary'
-const paretoOnly = ref(false);
-const currentView = ref('4');
+const weightsFilter = ref(props.initialWeights || 'all'); // 'all' | 'open' | 'proprietary'
+const paretoOnly = ref(Boolean(props.initialPareto));
+const currentView = ref(['1', '2', '3', '4'].includes(props.initialView) ? props.initialView : '4');
 const hiddenIds = ref(getStoredHiddenIds());
 const hiddenCount = computed(() => hiddenIds.value.size);
+
+const shareMenuOpen = ref(false);
+const copyFeedback = ref('');
+let copyTimer = null;
 
 let ready = false;
 let hoveredModelId = null;
 let hoveredPoint = null;
 const fixedModelId = ref(null);
 
-let models = data.models.filter(canPlot);
-const plottableModelsRef = ref(models);
-let providers = [...new Set(models.map(m => m.creator))].sort();
+let models = [];
+const plottableModelsRef = ref([]);
+let providers = [];
 
 function parseSseChunk(buffer, onDelta) {
   const lines = buffer.split('\n');
@@ -316,19 +323,23 @@ function getVisibleModels() {
 }
 
 function syncUrlState() {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || props.embedMode) return;
   const url = new URL(window.location.href);
-  if (currentView.value !== '4') url.searchParams.set('view', currentView.value);
+  const defaultView = ['1', '2', '3', '4'].includes(props.initialView) ? props.initialView : '4';
+  const defaultWeights = props.initialWeights || 'all';
+  const defaultPareto = Boolean(props.initialPareto);
+
+  if (currentView.value !== defaultView) url.searchParams.set('view', currentView.value);
   else url.searchParams.delete('view');
 
   const fixedModel = models.find(m => m.id === fixedModelId.value && !hiddenIds.value.has(m.id));
   if (fixedModel) url.searchParams.set('model', fixedModel.slug || fixedModel.id);
   else url.searchParams.delete('model');
 
-  if (weightsFilter.value !== 'all') url.searchParams.set('weights', weightsFilter.value);
+  if (weightsFilter.value !== defaultWeights) url.searchParams.set('weights', weightsFilter.value);
   else url.searchParams.delete('weights');
 
-  if (paretoOnly.value) url.searchParams.set('pareto', '1');
+  if (paretoOnly.value !== defaultPareto) url.searchParams.set('pareto', paretoOnly.value ? '1' : '0');
   else url.searchParams.delete('pareto');
 
   window.history.replaceState(null, '', url.pathname + url.search + url.hash);
@@ -382,7 +393,7 @@ async function locateModel(model) {
   closeSearch();
 }
 
-let orthoBlend = 0;
+let orthoBlend = currentView.value === '4' ? 0 : 1;
 let animFrameId = null;
 
 function installProjectionHook() {
@@ -773,7 +784,7 @@ const config = { responsive: true, displayModeBar: false, scrollZoom: false, dou
 const getLayout = (resetCamera = false) => ({
   paper_bgcolor: palette().bg,
   plot_bgcolor: palette().bg,
-  font: { family: 'Segoe UI, Microsoft YaHei, sans-serif', color: palette().text },
+  font: { family: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif", color: palette().text },
   margin: { l: 20, r: 20, t: 20, b: 20 },
   showlegend: false,
   uirevision: resetCamera ? Date.now() : (chart.value?.layout?.uirevision ?? 'model-chart-camera'),
@@ -975,26 +986,72 @@ const activeFilterBanner = computed(() => {
   return parts.join(' · ');
 });
 
+function buildEmbedCode() {
+  const params = new URLSearchParams();
+  if (currentView.value !== '4') params.set('view', currentView.value);
+  if (weightsFilter.value !== 'all') params.set('weights', weightsFilter.value);
+  if (paretoOnly.value) params.set('pareto', '1');
+  const fixedModel = models.find(m => m.id === fixedModelId.value && !hiddenIds.value.has(m.id));
+  if (fixedModel) params.set('model', fixedModel.slug || fixedModel.id);
+  const qs = params.toString();
+  const src = `${SITE_ORIGIN}/embed${qs ? `?${qs}` : ''}`;
+  return `<iframe src="${src}" width="100%" height="600" style="border:0;" loading="lazy" title="Interactive 3D LLM Benchmark Chart"></iframe>`;
+}
+
+async function copyShareText(mode) {
+  const text = mode === 'embed' ? buildEmbedCode() : window.location.href;
+  try {
+    await navigator.clipboard.writeText(text);
+    copyFeedback.value = mode === 'embed' ? 'Embed code copied' : 'Share link copied';
+  } catch {
+    copyFeedback.value = 'Copy failed';
+  }
+  shareMenuOpen.value = false;
+  clearTimeout(copyTimer);
+  copyTimer = setTimeout(() => { copyFeedback.value = ''; }, 2400);
+}
+
+function scrollToLeaderboard() {
+  document.getElementById('leaderboard-content')?.scrollIntoView({ behavior: 'smooth' });
+}
+
+async function locateModelBySlug(slug) {
+  if (!ready || !slug) return;
+  const matched = models.find(m => m.slug === slug || m.id === slug);
+  if (matched) await locateModel(matched);
+}
+
+defineExpose({ locateModelBySlug });
+
 onMounted(async () => {
   await nextTick();
   themeMedia = window.matchMedia('(prefers-color-scheme: dark)');
   themeMedia.addEventListener('change', handleThemeChange);
   try {
-    try {
-      const response = await fetch('/api/data', { signal: AbortSignal.timeout(10000) });
-      if (!response.ok) throw new Error(`Data HTTP ${response.status}`);
-      const latest = await response.json();
-      if (!Array.isArray(latest.models) || latest.models.length < 100) throw new Error('Invalid model data');
-      const knownDates = new Map(fallbackData.models.map(model => [model.id, model.releaseDate]));
-      data = { ...latest, models: latest.models.map(model => ({ ...model, releaseDate: model.releaseDate ?? knownDates.get(model.id) ?? null })) };
-      searchData.value = data.models;
-      updatedAt.value = data.retrievedAt;
-      models = data.models.filter(canPlot);
-      plottableModelsRef.value = models;
-      providers = [...new Set(models.map(m => m.creator))].sort();
-    } catch (error) {
-      console.warn('Using bundled model snapshot', error);
-    }
+    const [plotlyMod, loadedData] = await Promise.all([
+      import('plotly.js-gl3d-dist-min'),
+      (async () => {
+        try {
+          const response = await fetch('/api/data', { signal: AbortSignal.timeout(10000) });
+          if (!response.ok) throw new Error(`Data HTTP ${response.status}`);
+          const latest = await response.json();
+          if (!Array.isArray(latest.models) || latest.models.length < 100) throw new Error('Invalid model data');
+          return latest;
+        } catch (error) {
+          console.warn('Using bundled model snapshot', error);
+          const fallbackMod = await import('../../src/data.json');
+          return fallbackMod.default || fallbackMod;
+        }
+      })()
+    ]);
+
+    Plotly = plotlyMod.default || plotlyMod;
+    data = loadedData;
+    searchData.value = data.models;
+    updatedAt.value = data.retrievedAt;
+    models = data.models.filter(canPlot);
+    plottableModelsRef.value = models;
+    providers = [...new Set(models.map(m => m.creator))].sort();
 
     const params = new URLSearchParams(window.location.search);
     const urlView = params.get('view');
@@ -1003,11 +1060,13 @@ onMounted(async () => {
       orthoBlend = urlView === '4' ? 0 : 1;
     }
     const urlWeights = params.get('weights');
-    if (urlWeights && ['open', 'proprietary'].includes(urlWeights)) {
+    if (urlWeights && ['all', 'open', 'proprietary'].includes(urlWeights)) {
       weightsFilter.value = urlWeights;
     }
     if (params.get('pareto') === '1') {
       paretoOnly.value = true;
+    } else if (params.get('pareto') === '0') {
+      paretoOnly.value = false;
     }
 
     await Plotly.newPlot(chart.value, createTraces(), { ...getLayout(true), camera: viewCamera(currentView.value) }, config);
@@ -1068,6 +1127,7 @@ function handleThemeChange() {
 
 onBeforeUnmount(() => {
   cancelCameraAnimation();
+  clearTimeout(copyTimer);
   themeMedia?.removeEventListener('change', handleThemeChange);
   ready = false;
   window.removeEventListener('keydown', resetView);
@@ -1077,13 +1137,13 @@ onBeforeUnmount(() => {
     chart.value.removeEventListener('dblclick', handleDblClick);
     chart.value.removeEventListener('contextmenu', handleContextMenu);
     chart.value.removeEventListener('wheel', handleWheel);
-    Plotly.purge(chart.value);
+    Plotly?.purge(chart.value);
   }
 });
 </script>
 
 <template>
-  <main aria-label="AI Model 3D Chart">
+  <div class="chart-stage" role="region" aria-label="AI Model 3D Chart">
     <div v-if="searchOpen" class="search-overlay" @click.self="closeSearch">
       <section class="model-search" :class="{ 'has-chat': chatMessages.length || chatLoading || chatError }" role="dialog" aria-modal="true" aria-label="Model search and AI chat" @keydown.tab="trapSearchFocus" @keydown="handleResultKey">
         <div class="search-input-row">
@@ -1157,17 +1217,41 @@ onBeforeUnmount(() => {
       <button type="button" class="help-btn" :class="{ active: weightsFilter !== 'all' }" title="Cycle Open-weights / Proprietary filter (W)" @click="cycleWeightsFilter()">
         W {{ weightsFilter === 'all' ? 'All weights' : (weightsFilter === 'open' ? 'Open-weights' : 'Proprietary') }}
       </button>
+      <template v-if="!embedMode">
+        <span class="help-sep">·</span>
+        <span class="share-wrap">
+          <button type="button" class="help-btn" :class="{ active: shareMenuOpen }" title="Copy share link or embed iframe" @click="shareMenuOpen = !shareMenuOpen">
+            {{ copyFeedback || 'Share / Embed' }}
+          </button>
+          <span v-if="shareMenuOpen" class="share-popover" role="menu">
+            <button type="button" class="share-option" role="menuitem" @click="copyShareText('link')">Copy Share URL</button>
+            <button type="button" class="share-option" role="menuitem" @click="copyShareText('embed')">Copy Embed &lt;iframe&gt;</button>
+          </span>
+        </span>
+        <template v-if="showScrollCta">
+          <span class="help-sep">·</span>
+          <button type="button" class="help-btn" title="Scroll to benchmark table and FAQ" @click="scrollToLeaderboard()">↓ Data &amp; FAQ</button>
+        </template>
+      </template>
     </nav>
-    <p class="update-time">Last updated: <time :datetime="updatedAt">{{ updatedAtLabel }}</time> (UTC+8)</p>
+    <p v-if="!embedMode && updatedAt" class="update-time">Snapshot: <time :datetime="updatedAt">{{ updatedAtLabel }}</time></p>
+    <a v-if="embedMode" class="embed-attribution" href="https://ai.mou7s.com/" target="_blank" rel="noopener">Interactive chart by ai.mou7s.com</a>
     <div id="chart" :ref="el => chart = el" aria-label="X: Intelligence Index; Y: Cost per Task (USD); Z: Time per Task (min)" />
     <div v-if="activeFilterBanner" id="reset-tip" @click="resetAll()">
       {{ activeFilterBanner }} · <span class="action">Click to show all and reset view</span>
     </div>
     <p v-if="failed" id="error" role="alert">Chart failed to load. Check that WebGL is enabled and refresh.</p>
-  </main>
+  </div>
 </template>
 
 <style scoped>
+.chart-stage { position: relative; width: 100%; height: 100%; }
+.share-wrap { position: relative; display: inline-flex; align-items: center; }
+.share-popover { position: absolute; bottom: calc(100% + 6px); left: 0; display: flex; flex-direction: column; min-width: 152px; padding: 4px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; box-shadow: 0 8px 24px #0f172a1a; z-index: 15; }
+.share-option { border: 0; background: transparent; color: #334155; font: inherit; font-size: 11.5px; text-align: left; padding: 6px 8px; border-radius: 5px; cursor: pointer; white-space: nowrap; }
+.share-option:hover { background: #eff6ff; color: #1d4ed8; }
+.embed-attribution { position: absolute; right: 16px; bottom: 12px; z-index: 10; font-size: 11px; color: #64748b; text-decoration: none; background: rgba(255, 255, 255, 0.85); padding: 2px 7px; border-radius: 4px; }
+.embed-attribution:hover { color: #2563eb; text-decoration: underline; }
 .search-overlay { position: fixed; inset: 0; z-index: 20; background: #ffffff66; display: flex; justify-content: center; align-items: flex-start; padding-top: min(14vh, 100px); }
 .model-search { width: min(460px, calc(100vw - 36px)); font-size: 13px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; box-shadow: 0 16px 48px #0f172a14; transition: width 0.18s ease; }
 .model-search.has-chat { width: min(560px, calc(100vw - 36px)); }
@@ -1242,6 +1326,11 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 @media (prefers-color-scheme: dark) {
+  .share-popover { background: #182333; border-color: #40516a; }
+  .share-option { color: #dbe5f2; }
+  .share-option:hover { background: #24374e; color: #93c5fd; }
+  .embed-attribution { background: rgba(16, 23, 34, 0.85); color: #a2b1c6; }
+  .embed-attribution:hover { color: #93c5fd; }
   .search-overlay { background: #00000066; }
   .model-search, .search-results, .model-search input, .search-results button, #reset-tip {
     background: #182333; color: #dbe5f2; border-color: #40516a;

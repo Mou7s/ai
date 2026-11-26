@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /embed
+
+Sitemap: https://ai.mou7s.com/sitemap.xml
