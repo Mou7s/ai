@@ -175,7 +175,11 @@ export const FAQ_ITEMS = [
   },
   {
     question: 'Where does the benchmark data come from and how often is it updated?',
-    answer: 'All model metrics are sourced from the public Artificial Analysis leaderboard (https://artificialanalysis.ai/models/). Automated daily snapshots refresh the dataset, and every page displays the exact UTC timestamp of the underlying data snapshot.'
+    answer: 'All model metrics are sourced from the public Artificial Analysis leaderboard (https://artificialanalysis.ai/models/). Automated scheduled refreshes update the dataset, and every page displays the exact UTC timestamp of the underlying data snapshot.'
+  },
+  {
+    question: 'Does the interactive 3D chart require WebGL or a dedicated GPU?',
+    answer: 'No. The 3D scatter chart and 2D orthographic plane views are rendered with a lightweight pure HTML5 Canvas 2D engine with Retina scaling, so it works smoothly across modern desktop and mobile browsers—including Safari and environments where WebGL is disabled.'
   }
 ];
 
@@ -189,6 +193,7 @@ export function buildHomeJsonLd(snapshot, completeCount, canonicalUrl = `${SITE_
       url: canonicalUrl,
       applicationCategory: 'DeveloperApplication',
       operatingSystem: 'Any',
+      browserRequirements: 'Requires JavaScript and HTML5 Canvas 2D (no WebGL required)',
       inLanguage: 'en',
       description: VIEW_CONFIGS.home.description,
       image: OG_IMAGE_URL,

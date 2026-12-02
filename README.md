@@ -6,9 +6,9 @@ Live site: [ai.mou7s.com](https://ai.mou7s.com)
 
 ## Using the chart
 
-- Drag to rotate, scroll to zoom, and hover over a point to inspect its metrics, release date, and open-weights status.
+- Drag to rotate in 3D view (`Shift`-drag or right-drag to pan), scroll or pinch to zoom, and hover over a point to inspect its metrics, release date, and open-weights status.
 - Click a model to anchor scroll zoom to that point, even after moving the pointer away. Double-clicking or locating a search result also sets the anchor. Switching views centers on the anchored model and preserves the zoom distance. Resetting the view or hiding the anchored model restores zoom at the pointer.
-- Press `1` for intelligence/time, `2` for cost/time, `3` for intelligence/cost, and `4` to return to free 3D. Plane views use 2D axes; drag to pan and scroll to zoom at the pointer. Better values point toward the upper right.
+- Press `1` for intelligence/time, `2` for cost/time, `3` for intelligence/cost, and `4` to return to free 3D. Plane views smoothly interpolate to orthographic 2D axes; drag to pan and scroll to zoom at the pointer. Better values point toward the upper right.
 - Press `P` to toggle the **Pareto frontier** filter (retaining only non-dominated models for the active 3D or 2D view). Press `W` to cycle between all models, open-weights only, and proprietary only.
 - Press `/` to search by model or provider, or to ask **Cloudflare Workers AI** about the leaderboard. Search ignores case and splits letters from numbers, so `deep4.1` matches DeepSeek V4.1 Flash.
 - Use ↑ / ↓ to select a search result, Enter to locate it, Tab (or Enter on the AI prompt option) to ask Cloudflare Workers AI (`POST /api/chat` with streaming SSE), and Esc to close search. Results list locatable models before entries missing metrics, sorted by newest release date, and show release date, open-weights status, intelligence, cost, and time; unavailable metrics appear as `—` and cannot be located. Model names mentioned in AI responses are interactive pills that locate the model directly in the chart.
@@ -27,7 +27,9 @@ Cost comes from `intelligenceIndexCostPerTask.cost.total`; time comes from `inte
 
 ## Local development
 
-Nuxt 4, Vue 3, and Plotly, with Bun 1.4.3 for dependencies, development, testing, and static generation.
+Nuxt 4, Vue 3, and a custom zero-dependency HTML5 Canvas 2D 3D scatter renderer (`app/utils/canvas3dChart.js`), with Bun 1.4.3 for dependencies, development, testing, and static generation.
+
+The renderer uses `devicePixelRatio` scaling and a dirty-flag `requestAnimationFrame` loop with no WebGL or WebGPU requirement, keeping the client bundle lightweight and responsive across desktop and mobile browsers (including Safari and environments without WebGL).
 
 ```sh
 bun install --frozen-lockfile

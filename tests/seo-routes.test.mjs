@@ -70,6 +70,7 @@ test('buildHomeJsonLd produces valid WebApplication, Dataset, and FAQPage schema
   const schemas = buildHomeJsonLd(snapshot, complete.length);
   assert.equal(schemas.length, 3);
   assert.equal(schemas[0]['@type'], 'WebApplication');
+  assert.ok(schemas[0].browserRequirements.includes('Canvas 2D'));
   assert.equal(schemas[1]['@type'], 'Dataset');
   assert.equal(schemas[1].isBasedOn, 'https://artificialanalysis.ai/models/');
   assert.equal(schemas[1].dateModified, snapshot.retrievedAt);
