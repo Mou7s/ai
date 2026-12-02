@@ -18,7 +18,6 @@
   },
   "dependencies": {
     "nuxt": "^4.6.3",
-    "plotly.js-gl3d-dist-min": "^4.3.0",
     "vue": "^3.5.44"
   },
   "devDependencies": {

@@ -13,15 +13,11 @@ import {
   searchModels
 } from '../utils/chartFilters';
 import {
-  initialCamera,
   planeViews,
   viewCamera,
-  vecSub,
-  vecDot,
-  vecCross,
-  orthoUp,
-  interpolateCamera
+  vecSub
 } from '../utils/chartCamera';
+import { createCanvas3DChart } from '../utils/canvas3dChart';
 import { SITE_ORIGIN, formatUtcTimestamp } from '../utils/seoData';
 
 const props = defineProps({
@@ -32,7 +28,7 @@ const props = defineProps({
   showScrollCta: { type: Boolean, default: true }
 });
 
-let Plotly = null;
+let chartInstance = null;
 let data = { retrievedAt: null, models: [] };
 let themeMedia = null;
 
@@ -43,28 +39,10 @@ function palette() {
     : { bg: '#ffffff', text: '#465366', grid: '#e0e6ee', border: '#cbd5e1', muted: '#64748b', panel: '#ffffff', ability: '#7b9bc9', cost: '#7ba58b', time: '#a18bc5' };
 }
 
-async function applySystemTheme() {
-  if (!ready || !chart.value) return;
-  const p = palette();
-  const patch = {
-    paper_bgcolor: p.bg,
-    plot_bgcolor: p.bg,
-    'font.color': p.text,
-    hoverlabel: { bgcolor: p.panel, bordercolor: p.border, font: { color: p.text, size: 12 } }
-  };
-  const axes = [['scene.xaxis', p.ability], ['scene.yaxis', p.cost], ['scene.zaxis', p.time]];
-  for (const [axis, color] of axes) {
-    patch[axis + '.gridcolor'] = p.grid;
-    patch[axis + '.linecolor'] = p.border;
-    patch[axis + '.tickfont.color'] = color;
-    patch[axis + '.title.font.color'] = color;
-    patch[axis + '.color'] = color;
-  }
+function applySystemTheme() {
+  if (!ready || !chartInstance) return;
   // Update presentation only: retain camera, axis ranges, and hidden models.
-  await Plotly.relayout(chart.value, patch);
-  await Plotly.restyle(chart.value, { 'marker.line.color': p.bg });
-  await Plotly.restyle(chart.value, { 'marker.color': p.muted, 'marker.line.color': p.muted }, [chart.value.data.length - 1]);
-  syncSceneState(getLiveCamera(), currentView.value);
+  chartInstance.setTheme(palette());
 }
 
 const chart = ref(null);
@@ -94,13 +72,14 @@ const copyFeedback = ref('');
 let copyTimer = null;
 
 let ready = false;
-let hoveredModelId = null;
-let hoveredPoint = null;
 const fixedModelId = ref(null);
 
 let models = [];
 const plottableModelsRef = ref([]);
-let providers = [];
+
+watch(searchOpen, open => {
+  chartInstance?.setInteractive(!open);
+});
 
 function parseSseChunk(buffer, onDelta) {
   const lines = buffer.split('\n');
@@ -345,349 +324,118 @@ function syncUrlState() {
   window.history.replaceState(null, '', url.pathname + url.search + url.hash);
 }
 
-async function refreshPlotKeepCamera() {
-  if (!ready || !chart.value) return;
-  const savedCamera = getLiveCamera();
-  const layout = getLayout(false);
-  layout.scene.camera = savedCamera;
-  await Plotly.react(chart.value, createTraces(), layout, config).catch(console.error);
-  syncSceneState(savedCamera, currentView.value);
+function refreshPlotKeepCamera() {
+  if (!ready || !chartInstance) return;
+  chartInstance.setData(buildChartData());
+  chartInstance.setViewState({
+    view: currentView.value,
+    hiddenAxisIdx: planeViews[currentView.value]?.hiddenIdx ?? null,
+    dragMode: currentView.value === '4' ? 'orbit' : 'pan'
+  });
 }
 
-async function cycleWeightsFilter() {
+function cycleWeightsFilter() {
   const order = ['all', 'open', 'proprietary'];
   weightsFilter.value = order[(order.indexOf(weightsFilter.value) + 1) % order.length];
   syncUrlState();
-  await refreshPlotKeepCamera();
+  refreshPlotKeepCamera();
 }
 
-async function toggleParetoOnly() {
+function toggleParetoOnly() {
   paretoOnly.value = !paretoOnly.value;
   syncUrlState();
-  await refreshPlotKeepCamera();
+  refreshPlotKeepCamera();
 }
 
 async function locateModel(model) {
   if (!ready || !canPlot(model)) return;
-  let needsReact = false;
+  let needsRefresh = false;
   if (hiddenIds.value.has(model.id)) {
     hiddenIds.value = new Set([...hiddenIds.value].filter(id => id !== model.id));
     saveStoredHiddenIds(hiddenIds.value);
-    needsReact = true;
+    needsRefresh = true;
   }
   if ((weightsFilter.value === 'open' && !model.openWeights) || (weightsFilter.value === 'proprietary' && model.openWeights)) {
     weightsFilter.value = 'all';
-    needsReact = true;
+    needsRefresh = true;
   }
   if (paretoOnly.value) {
     const visibleIds = new Set(getVisibleModels().map(m => m.id));
     if (!visibleIds.has(model.id)) {
       paretoOnly.value = false;
-      needsReact = true;
+      needsRefresh = true;
     }
   }
-  if (needsReact) {
-    await refreshPlotKeepCamera();
+  if (needsRefresh) {
+    refreshPlotKeepCamera();
   }
   centerOnPoint({ x: model.intelligence, y: model.cost, z: model.timeSeconds / 60 }, model.id);
   closeSearch();
 }
 
-let orthoBlend = currentView.value === '4' ? 0 : 1;
-let animFrameId = null;
-
-function installProjectionHook() {
-  const sceneObj = chart.value?._fullLayout?.scene?._scene;
-  const glplot = sceneObj?.glplot;
-  if (!glplot?.cameraParams) return;
-  if (sceneObj.camera) {
-    sceneObj.camera.enableWheel = false;
-  }
-  if (!glplot.cameraParams._orthoHooked) {
-    const rawProjection = glplot.cameraParams.projection;
-    Object.defineProperty(glplot.cameraParams, '_orthoHooked', { value: true });
-    Object.defineProperty(glplot.cameraParams, 'projection', {
-      enumerable: true,
-      configurable: true,
-      get() {
-        if (orthoBlend > 1e-4 && rawProjection[11] === -1 && rawProjection[15] === 0) {
-          const cam = glplot.camera;
-          const d = cam?.distance || Math.hypot(
-            (cam?.eye?.[0] ?? 1.65) - (cam?.center?.[0] ?? 0),
-            (cam?.eye?.[1] ?? 1.65) - (cam?.center?.[1] ?? 0),
-            (cam?.eye?.[2] ?? 1.1) - (cam?.center?.[2] ?? 0)
-          ) || 1.95;
-          const a = orthoBlend;
-          rawProjection[10] = (1 - a) * rawProjection[10] - 0.1 * a;
-          rawProjection[11] = -(1 - a);
-          rawProjection[14] = (1 - a) * rawProjection[14] - 0.1 * a * d;
-          rawProjection[15] = a * d;
-        }
-        return rawProjection;
-      }
-    });
-  }
-  const axes = glplot.axes;
-  if (axes && !axes._planeDrawHooked) {
-    Object.defineProperty(axes, '_planeDrawHooked', { value: true });
-    const origAxesDraw = axes.draw.bind(axes);
-    axes.draw = function (cameraParams) {
-      if (axes._lines && !axes._lines._planeHooked) {
-        const linesObj = axes._lines;
-        const origDrawAxisTicks = linesObj.drawAxisTicks.bind(linesObj);
-        Object.defineProperty(linesObj, '_planeHooked', { value: true });
-        linesObj.drawAxisTicks = function (axisIdx, offset, tickVec, color, width) {
-          const hIdx = planeViews[currentView.value]?.hiddenIdx;
-          if (orthoBlend > 0.7 && hIdx !== undefined && axisIdx !== hIdx) {
-            const pIdx = 3 - axisIdx - hIdx;
-            const b0 = axes.bounds[0][pIdx];
-            const b1 = axes.bounds[1][pIdx];
-            const useHigh = currentView.value === '3' || (currentView.value === '1' && pIdx === 0);
-            const adjOffset = [offset[0], offset[1], offset[2]];
-            adjOffset[pIdx] = useHigh ? b1 : b0;
-            const len = Math.hypot(tickVec[0], tickVec[1], tickVec[2]);
-            const adjTick = [0, 0, 0];
-            adjTick[pIdx] = (useHigh ? 1 : -1) * len;
-            return origDrawAxisTicks(axisIdx, adjOffset, adjTick, color, width);
-          }
-          return origDrawAxisTicks(axisIdx, offset, tickVec, color, width);
-        };
-      }
-      return origAxesDraw(cameraParams);
-    };
-  }
-  if (axes?._text && !axes._text._planeHooked) {
-    const textObj = axes._text;
-    const origDrawTicks = textObj.drawTicks.bind(textObj);
-    const origDrawLabel = textObj.drawLabel.bind(textObj);
-    Object.defineProperty(textObj, '_planeHooked', { value: true });
-
-    const getDistanceRatio = () => {
-      const cam = glplot.camera;
-      const d = cam?.distance || Math.hypot(
-        (cam?.eye?.[0] ?? 1.65) - (cam?.center?.[0] ?? 0),
-        (cam?.eye?.[1] ?? 1.65) - (cam?.center?.[1] ?? 0),
-        (cam?.eye?.[2] ?? 1.1) - (cam?.center?.[2] ?? 0)
-      ) || 1.95;
-      return d / 1.95;
-    };
-
-    const getPlaneEdge = (axisIdx, hIdx, axesBounds) => {
-      const pIdx = 3 - axisIdx - hIdx;
-      const b0 = axesBounds[0][pIdx];
-      const b1 = axesBounds[1][pIdx];
-      const span = (b1 - b0) || 1;
-      // Place horizontal axis on bottom edge and vertical axis on left edge for all 3 faces.
-      const useHigh = currentView.value === '3' || (currentView.value === '1' && pIdx === 0);
-      const edge = useHigh ? b1 : b0;
-      const sign = useHigh ? 1 : -1;
-      return { pIdx, edge, sign, span };
-    };
-
-    textObj.drawTicks = function (axisIdx, scale, angle, offset, color, axisVec, alignDir, alignOpt) {
-      const hIdx = planeViews[currentView.value]?.hiddenIdx;
-      if (orthoBlend > 0.7 && hIdx !== undefined && axisIdx !== hIdx) {
-        const { pIdx, edge, sign, span } = getPlaneEdge(axisIdx, hIdx, axes.bounds);
-        const adjOffset = [offset[0], offset[1], offset[2]];
-        adjOffset[pIdx] = edge + sign * span * 0.042 * getDistanceRatio();
-        return origDrawTicks(axisIdx, scale, angle, adjOffset, color, axisVec, [0, 0, 0], [0, 0.5, 1]);
-      }
-      return origDrawTicks(axisIdx, scale, angle, offset, color, axisVec, alignDir, alignOpt);
-    };
-
-    textObj.drawLabel = function (axisIdx, scale, angle, offset, color, axisVec, alignDir, alignOpt) {
-      const hIdx = planeViews[currentView.value]?.hiddenIdx;
-      if (orthoBlend > 0.7 && hIdx !== undefined && axisIdx !== hIdx) {
-        const { pIdx, edge, sign, span } = getPlaneEdge(axisIdx, hIdx, axes.bounds);
-        const adjOffset = [offset[0], offset[1], offset[2]];
-        adjOffset[pIdx] = edge + sign * span * 0.115 * getDistanceRatio();
-        const dir = [0, 0, 0];
-        dir[axisIdx] = 1;
-        return origDrawLabel(axisIdx, scale, angle, adjOffset, color, axisVec, dir, [0, 0.5, 1]);
-      }
-      return origDrawLabel(axisIdx, scale, angle, offset, color, axisVec, alignDir, alignOpt);
-    };
-  }
-}
-
-function getLiveCamera() {
-  const sceneObj = chart.value?._fullLayout?.scene?._scene;
-  if (sceneObj?.getCamera) {
-    const cam = sceneObj.getCamera();
-    return {
-      eye: { ...cam.eye },
-      center: { ...(cam.center || { x: 0, y: 0, z: 0 }) },
-      up: { ...cam.up },
-      projection: { type: 'perspective' }
-    };
-  }
-  const fallback = chart.value?._fullLayout?.scene?.camera ?? viewCamera(currentView.value);
-  return {
-    eye: { ...fallback.eye },
-    center: { ...(fallback.center || { x: 0, y: 0, z: 0 }) },
-    up: { ...fallback.up },
-    projection: { type: 'perspective' }
-  };
-}
-
-function cancelCameraAnimation() {
-  if (animFrameId !== null) {
-    cancelAnimationFrame(animFrameId);
-    animFrameId = null;
-  }
-}
-
-function applyLiveCamera(cam, blend) {
-  orthoBlend = blend;
-  const sceneObj = chart.value?._fullLayout?.scene?._scene;
-  if (!sceneObj?.camera || !sceneObj?.glplot) return;
-  installProjectionHook();
-  sceneObj.camera.lookAt(
-    [cam.eye.x, cam.eye.y, cam.eye.z],
-    [cam.center.x, cam.center.y, cam.center.z],
-    [cam.up.x, cam.up.y, cam.up.z]
-  );
-  sceneObj.glplot.redraw();
-}
-
-function setHiddenAxis(hiddenIdx = null) {
-  const sceneObj = chart.value?._fullLayout?.scene?._scene;
-  if (!sceneObj?.axesOptions) return;
-  for (let i = 0; i < 3; i++) {
-    const show = i !== hiddenIdx;
-    sceneObj.axesOptions.tickEnable[i] = show;
-    sceneObj.axesOptions.labelEnable[i] = show;
-    sceneObj.axesOptions.gridEnable[i] = show;
-  }
-}
-
-function setDragMode(view = currentView.value) {
-  const isOrbit = view === '4';
-  const fullScene = chart.value?._fullLayout?.scene;
-  if (fullScene) {
-    fullScene.dragmode = isOrbit ? 'orbit' : 'pan';
-    if (fullScene._scene?.camera) {
-      fullScene._scene.camera.keyBindingMode = isOrbit ? 'rotate' : 'pan';
-    }
-  }
-  if (chart.value?.layout?.scene) {
-    chart.value.layout.scene.dragmode = isOrbit ? 'orbit' : 'pan';
-  }
-}
-
-function syncSceneState(cam, view = currentView.value) {
-  if (!chart.value) return;
-  const hiddenIdx = planeViews[view]?.hiddenIdx ?? null;
-  setHiddenAxis(hiddenIdx);
-  setDragMode(view);
-  if (chart.value.layout?.scene) {
-    chart.value.layout.scene.camera = structuredClone(cam);
-  }
-  if (chart.value._fullLayout?.scene) {
-    chart.value._fullLayout.scene.camera = structuredClone(cam);
-  }
-  installProjectionHook();
-  sceneRedraw();
-}
-
-function sceneRedraw() {
-  chart.value?._fullLayout?.scene?._scene?.glplot?.redraw();
-}
-
-function animateCamera(targetCam, { targetOrtho = orthoBlend, duration = 420, dipOrtho = false, onComplete } = {}) {
-  cancelCameraAnimation();
-  const startCam = getLiveCamera();
-  const startOrtho = orthoBlend;
-  const startTime = performance.now();
-
-  const step = (now) => {
-    const raw = Math.min(1, (now - startTime) / duration);
-    // Smooth easeInOutCubic
-    const t = raw < 0.5 ? 4 * raw * raw * raw : 1 - Math.pow(-2 * raw + 2, 3) / 2;
-    const frameCam = interpolateCamera(startCam, targetCam, t);
-    let frameOrtho = startOrtho + (targetOrtho - startOrtho) * t;
-    if (dipOrtho && startOrtho > 0.5 && targetOrtho > 0.5) {
-      frameOrtho = 1 - 0.35 * Math.sin(Math.PI * t);
-    }
-    applyLiveCamera(frameCam, frameOrtho);
-
-    if (raw < 1) {
-      animFrameId = requestAnimationFrame(step);
-    } else {
-      animFrameId = null;
-      applyLiveCamera(targetCam, targetOrtho);
-      onComplete?.(targetCam);
-    }
-  };
-
-  animFrameId = requestAnimationFrame(step);
-}
-
-async function switchToView(targetView) {
-  if (!ready || !chart.value) return;
+function switchToView(targetView) {
+  if (!ready || !chartInstance) return;
   clearHover();
   const previousView = currentView.value;
   currentView.value = targetView;
   syncUrlState();
   if (paretoOnly.value && previousView !== targetView) {
-    await refreshPlotKeepCamera();
+    refreshPlotKeepCamera();
   }
   const targetCam = viewCamera(targetView);
   const fixedModel = models.find(model => model.id === fixedModelId.value && !hiddenIds.value.has(model.id));
   if (fixedModel) {
-    const center = pointToScene({ x: fixedModel.intelligence, y: fixedModel.cost, z: fixedModel.timeSeconds / 60 });
-    const camera = getLiveCamera();
+    const center = chartInstance.pointToScene({ x: fixedModel.intelligence, y: fixedModel.cost, z: fixedModel.timeSeconds / 60 });
+    const camera = chartInstance.getCamera();
     const radius = Math.hypot(...vecSub(camera.eye, camera.center));
     const direction = vecSub(targetCam.eye, targetCam.center);
-    const length = Math.hypot(...direction);
+    const length = Math.hypot(...direction) || 1;
     targetCam.center = center;
     targetCam.eye = Object.fromEntries(['x', 'y', 'z'].map((key, index) => [
       key, center[key] + direction[index] / length * radius
     ]));
   }
   const targetOrtho = targetView === '4' ? 0 : 1;
+  const dragMode = targetView === '4' ? 'orbit' : 'pan';
 
   // Show all 3 axes during rotation so the 3D cube frame is visible while turning.
-  setHiddenAxis(null);
-  setDragMode(targetView);
+  chartInstance.setViewState({ view: targetView, hiddenAxisIdx: null, dragMode });
 
-  animateCamera(targetCam, {
+  chartInstance.animateCamera(targetCam, {
     targetOrtho,
     duration: 420,
     dipOrtho: previousView !== '4' && targetView !== '4' && previousView !== targetView,
-    onComplete: (finalCam) => {
-      syncSceneState(finalCam, targetView);
+    onComplete: () => {
+      chartInstance?.setViewState({
+        view: targetView,
+        hiddenAxisIdx: planeViews[targetView]?.hiddenIdx ?? null,
+        dragMode,
+        orthoBlend: targetOrtho
+      });
       clearHover();
     }
   });
 }
 
-async function handleViewKey(event) {
+function handleViewKey(event) {
   if (event.ctrlKey || event.metaKey || event.altKey || event.repeat || event.isComposing || searchOpen.value) return;
   if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
-  if (!ready || !chart.value) return;
+  if (!ready || !chartInstance) return;
   const k = event.key.toLowerCase();
   if (['1', '2', '3', '4'].includes(k)) {
     event.preventDefault();
-    await switchToView(k);
+    switchToView(k);
   } else if (k === 'p') {
     event.preventDefault();
-    await toggleParetoOnly();
+    toggleParetoOnly();
   } else if (k === 'w') {
     event.preventDefault();
-    await cycleWeightsFilter();
+    cycleWeightsFilter();
   }
 }
 
 function clearHover() {
-  // Clear Plotly's rendered tooltip.
-  if (chart.value) {
-    Plotly.Fx.unhover(chart.value);
-    // Fx.unhover handles Cartesian plots; gl3d owns a separate SVG layer.
-    chart.value.querySelectorAll('.hovertext').forEach(label => label.remove());
-  }
-  hoveredModelId = null;
-  hoveredPoint = null;
+  chartInstance?.clearHover();
 }
 
 const colors = {
@@ -699,8 +447,6 @@ const colors = {
   SpaceXAI: '#6d5abe',
   'Institute of Foundation Models': '#405cc5'
 };
-const escape = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
-
 function modelRange(key, scale = 1) {
   const visible = getVisibleModels();
   const pool = visible.length ? visible : models.filter(model => !hiddenIds.value.has(model.id));
@@ -712,269 +458,103 @@ function modelRange(key, scale = 1) {
   return [0, Math.ceil(maximum / step) * step];
 }
 
-const axis = (title, range, color, hideZero = false, prefix = '') => {
-  const rough = range[1] / 8;
-  const magnitude = 10 ** Math.floor(Math.log10(rough));
-  const step = [1, 2, 5, 10].find(value => value * magnitude >= rough) * magnitude;
-  const ticks = Array.from({ length: Math.round(range[1] / step) + 1 }, (_, index) => index * step);
-  return ({
-    title: { text: title, font: { size: 13, color } },
-    gridcolor: palette().grid,
-    zeroline: false,
-    linecolor: palette().border,
-    showbackground: false,
-    tickfont: { size: 11, color },
-    color,
-    showline: false,
-    linewidth: 1,
-    showspikes: false,
-    tickmode: 'array',
-    tickvals: ticks,
-    ticktext: ticks.map(value => hideZero && value === 0 ? '' : `${prefix}${value}`),
-    autorange: false,
-    range
-  });
-};
+function buildChartData() {
+  const visible = getVisibleModels();
+  const xRange = modelRange('intelligence');
+  const yRange = modelRange('cost');
+  const zRange = modelRange('timeSeconds', 60);
 
-function createTraces() {
-  const visibleSet = new Set(getVisibleModels().map(m => m.id));
-  const traces = providers.map(provider => {
-    const group = models.filter(m => m.creator === provider && visibleSet.has(m.id));
-    return {
-      type: 'scatter3d',
-      mode: 'markers',
-      name: provider,
-      x: group.map(m => m.intelligence),
-      y: group.map(m => m.cost),
-      z: group.map(m => m.timeSeconds / 60),
-      text: group.map(m => escape(m.name)),
-      hovertext: group.map(m => `${formatReleaseDate(m.releaseDate)} · ${m.openWeights ? 'Open-weights' : 'Proprietary'}`),
-      customdata: group.map(m => m.id),
-      marker: {
-        size: group.map(m => m.id === fixedModelId.value ? 6.5 : 5),
-        color: colors[provider] || (group[0] && group[0].color),
-        opacity: 0.9,
-        line: { color: palette().bg, width: 0.6 }
-      },
-      hovertemplate:
-        '<b>%{text}</b><br>Provider: ' + escape(provider) +
-        '<br>Intelligence Index: %{x:.2f}<br>Cost per Task: $%{y:.4f}<br>Time per Task: %{z:.2f} min<br>Release: %{hovertext}<br><span style="color:#94a3b8;font-size:11px;">Double-click to center · Right-click to hide</span><extra></extra>'
-    };
-  });
-  traces.push({
-    type: 'scatter3d',
-    mode: 'markers',
-    x: [modelRange('intelligence')[1], modelRange('intelligence')[1]],
-    y: [0, 0],
-    z: [0, 0],
-    marker: {
-      symbol: ['circle-open', 'circle'],
-      size: [4, 1.2],
-      color: palette().muted,
-      line: { color: palette().muted, width: 1 }
+  return {
+    points: visible.map(m => ({
+      id: m.id,
+      name: m.name,
+      provider: m.creator,
+      x: m.intelligence,
+      y: m.cost,
+      z: m.timeSeconds / 60,
+      color: colors[m.creator] || m.color,
+      releaseDate: m.releaseDate,
+      openWeights: m.openWeights,
+      releaseLabel: `${formatReleaseDate(m.releaseDate)} · ${m.openWeights ? 'Open-weights' : 'Proprietary'}`
+    })),
+    ranges: { x: xRange, y: yRange, z: zRange },
+    axes: {
+      x: { title: 'X · Intelligence Index', range: xRange, hideZero: false, prefix: '' },
+      y: { title: 'Y · Cost per Task (USD)', range: yRange, hideZero: true, prefix: '$' },
+      z: { title: 'Z · Time per Task (min)', range: zRange, hideZero: true, prefix: '' }
     },
-    hoverinfo: 'skip',
-    showlegend: false
-  });
-  return traces;
+    pinnedId: fixedModelId.value,
+    targetPoint: { x: xRange[1], y: 0, z: 0 }
+  };
 }
 
-const config = { responsive: true, displayModeBar: false, scrollZoom: false, doubleClick: false };
-
-const getLayout = (resetCamera = false) => ({
-  paper_bgcolor: palette().bg,
-  plot_bgcolor: palette().bg,
-  font: { family: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif", color: palette().text },
-  margin: { l: 20, r: 20, t: 20, b: 20 },
-  showlegend: false,
-  uirevision: resetCamera ? Date.now() : (chart.value?.layout?.uirevision ?? 'model-chart-camera'),
-  scene: {
-    xaxis: axis('X · Intelligence Index', modelRange('intelligence'), palette().ability),
-    yaxis: axis('Y · Cost per Task (USD)', modelRange('cost'), palette().cost, true, '$'),
-    zaxis: axis('Z · Time per Task (min)', modelRange('timeSeconds', 60), palette().time, true),
-    aspectmode: 'cube',
-    camera: resetCamera ? viewCamera(currentView.value) : getLiveCamera(),
-    dragmode: currentView.value === '4' ? 'orbit' : 'pan'
-  },
-  hoverlabel: { bgcolor: palette().panel, bordercolor: palette().border, font: { color: palette().text, size: 12 } }
-});
-
-async function hideModel(id) {
-  if (!id || !ready || !chart.value) return;
-  cancelCameraAnimation();
-  const savedCamera = getLiveCamera();
+function hideModel(id) {
+  if (!id || !ready || !chartInstance) return;
+  chartInstance.cancelAnimation();
   hiddenIds.value = new Set([...hiddenIds.value, id]);
   if (fixedModelId.value === id) fixedModelId.value = null;
   saveStoredHiddenIds(hiddenIds.value);
   syncUrlState();
   clearHover();
-  const layout = getLayout(false);
-  layout.scene.camera = savedCamera;
-  await Plotly.react(chart.value, createTraces(), layout, config).catch(console.error);
-  syncSceneState(savedCamera, currentView.value);
-  clearHover();
-}
-
-function pointToScene(pt) {
-  const scene = chart.value?._fullLayout?.scene;
-  const xr = modelRange('intelligence');
-  const yr = modelRange('cost');
-  const zr = modelRange('timeSeconds', 60);
-  // Plotly maps each axis into a centered scene cube before applying the camera.
-  const toScene = (range, value, aspect = 1) =>
-    ((value - range[0]) / (range[1] - range[0]) - 0.5) * aspect;
-  return {
-    x: toScene(xr, pt.x, scene?.aspectratio?.x),
-    y: toScene(yr, pt.y, scene?.aspectratio?.y),
-    z: toScene(zr, pt.z, scene?.aspectratio?.z)
-  };
+  refreshPlotKeepCamera();
 }
 
 function centerOnPoint(pt, modelId) {
-  if (!pt || !ready || !chart.value) return;
-  const center = pointToScene(pt);
+  if (!pt || !ready || !chartInstance) return;
+  const center = chartInstance.pointToScene(pt);
   if (!Object.values(center).every(Number.isFinite)) return;
   fixedModelId.value = modelId ?? null;
+  chartInstance.setPinnedId(fixedModelId.value);
   syncUrlState();
 
-  const camera = getLiveCamera();
+  const camera = chartInstance.getCamera();
   const previousCenter = camera.center || { x: 0, y: 0, z: 0 };
   const eye = Object.fromEntries(['x', 'y', 'z'].map(key => [
     key, camera.eye[key] + center[key] - previousCenter[key]
   ]));
   const targetCam = { up: { ...camera.up }, projection: { type: 'perspective' }, center, eye };
+  const targetOrtho = currentView.value === '4' ? 0 : 1;
 
-  animateCamera(targetCam, {
-    targetOrtho: currentView.value === '4' ? 0 : 1,
+  chartInstance.animateCamera(targetCam, {
+    targetOrtho,
     duration: 360,
-    onComplete: (finalCam) => {
-      syncSceneState(finalCam, currentView.value);
+    onComplete: () => {
+      chartInstance?.setViewState({
+        view: currentView.value,
+        hiddenAxisIdx: planeViews[currentView.value]?.hiddenIdx ?? null,
+        dragMode: currentView.value === '4' ? 'orbit' : 'pan',
+        orthoBlend: targetOrtho
+      });
     }
   });
 }
 
-function handleWheel(event) {
-  if (!ready || !chart.value || searchOpen.value) return;
-  const sceneObj = chart.value._fullLayout?.scene?._scene;
-  const glplot = sceneObj?.glplot;
-  const canvas = glplot?.canvas || chart.value;
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-
-  event.preventDefault();
-  cancelCameraAnimation();
-
-  const xNdc = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  const yNdc = 1 - ((event.clientY - rect.top) / rect.height) * 2;
-  const delta = event.deltaMode === 1 ? event.deltaY * 33 : event.deltaMode === 2 ? event.deltaY * 300 : event.deltaY;
-  const zoomFactor = Math.exp(Math.max(-0.5, Math.min(0.5, delta * 0.0012)));
-
-  const cam = getLiveCamera();
-  const v = vecSub(cam.eye, cam.center);
-  const d = Math.hypot(...v) || 1.95;
-  const dNew = Math.max(0.15, Math.min(12, d * zoomFactor));
-  const s = dNew / d;
-
-  const fixedModel = models.find(model => model.id === fixedModelId.value && !hiddenIds.value.has(model.id));
-  if (fixedModel) {
-    const anchor = pointToScene({ x: fixedModel.intelligence, y: fixedModel.cost, z: fixedModel.timeSeconds / 60 });
-    // Scale both camera positions around the model so its screen position stays fixed.
-    const scalePosition = position => Object.fromEntries(['x', 'y', 'z'].map(key => [
-      key, anchor[key] + (position[key] - anchor[key]) * s
-    ]));
-    const nextCam = { ...cam, center: scalePosition(cam.center), eye: scalePosition(cam.eye) };
-    applyLiveCamera(nextCam, orthoBlend);
-    syncSceneState(nextCam);
-    return;
-  }
-
-  const b = [v[0] / d, v[1] / d, v[2] / d];
-  const u = orthoUp([cam.up.x, cam.up.y, cam.up.z], b);
-  const r = vecCross(u, b);
-
-  const fovy = glplot?.fovy || Math.PI / 4;
-  const halfTan = Math.tan(fovy / 2);
-  const aspect = rect.width / rect.height;
-
-  let refDepth = d;
-  if (orthoBlend < 0.5 && hoveredPoint) {
-    const ptScene = pointToScene(hoveredPoint);
-    const toEye = vecSub(cam.eye, ptScene);
-    const ptDepth = vecDot(toEye, b);
-    if (Number.isFinite(ptDepth) && ptDepth > 0.05) {
-      refDepth = Math.max(0.2 * d, Math.min(2.5 * d, ptDepth));
-    }
-  }
-
-  const xCam = xNdc * refDepth * aspect * halfTan;
-  const yCam = yNdc * refDepth * halfTan;
-  const move = 1 - s;
-
-  const nextCenter = {
-    x: cam.center.x + move * (xCam * r[0] + yCam * u[0]),
-    y: cam.center.y + move * (xCam * r[1] + yCam * u[1]),
-    z: cam.center.z + move * (xCam * r[2] + yCam * u[2])
-  };
-  const nextEye = {
-    x: nextCenter.x + b[0] * dNew,
-    y: nextCenter.y + b[1] * dNew,
-    z: nextCenter.z + b[2] * dNew
-  };
-  const nextCam = {
-    center: nextCenter,
-    eye: nextEye,
-    up: cam.up,
-    projection: { type: 'perspective' }
-  };
-
-  applyLiveCamera(nextCam, orthoBlend);
-  if (chart.value.layout?.scene) chart.value.layout.scene.camera = structuredClone(nextCam);
-  if (chart.value._fullLayout?.scene) chart.value._fullLayout.scene.camera = structuredClone(nextCam);
-}
-
-async function resetView(event) {
+function resetView(event) {
   if (event && event instanceof KeyboardEvent) {
     if (event.key.toLowerCase() !== 'r' || event.ctrlKey || event.metaKey || event.altKey || event.repeat || event.isComposing || searchOpen.value) return;
     if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
   }
-  if (!ready || !chart.value) return;
+  if (!ready || !chartInstance) return;
 
   fixedModelId.value = null;
+  chartInstance.setPinnedId(null);
   syncUrlState();
   clearHover();
-  await switchToView(currentView.value);
+  switchToView(currentView.value);
 }
 
-async function resetAll() {
-  if (!ready || !chart.value) return;
+function resetAll() {
+  if (!ready || !chartInstance) return;
   fixedModelId.value = null;
   weightsFilter.value = 'all';
   paretoOnly.value = false;
-  cancelCameraAnimation();
-  const currentCam = getLiveCamera();
+  chartInstance.cancelAnimation();
   hiddenIds.value = new Set();
   clearStoredHiddenIds();
   syncUrlState();
   clearHover();
-  const layout = getLayout(false);
-  layout.scene.camera = currentCam;
-  await Plotly.react(chart.value, createTraces(), layout, config).catch(console.error);
-  installProjectionHook();
-  await switchToView(currentView.value);
-}
-
-function handleContextMenu(event) {
-  event.preventDefault();
-  if (hoveredModelId) {
-    hideModel(hoveredModelId);
-  }
-}
-
-function handleDblClick(event) {
-  if (event) event.preventDefault();
-  if (hoveredPoint) {
-    centerOnPoint(hoveredPoint, hoveredModelId);
-  }
+  chartInstance.setData(buildChartData());
+  switchToView(currentView.value);
 }
 
 const activeFilterBanner = computed(() => {
@@ -1028,36 +608,29 @@ onMounted(async () => {
   themeMedia = window.matchMedia('(prefers-color-scheme: dark)');
   themeMedia.addEventListener('change', handleThemeChange);
   try {
-    const [plotlyMod, loadedData] = await Promise.all([
-      import('plotly.js-gl3d-dist-min'),
-      (async () => {
-        try {
-          const response = await fetch('/api/data', { signal: AbortSignal.timeout(10000) });
-          if (!response.ok) throw new Error(`Data HTTP ${response.status}`);
-          const latest = await response.json();
-          if (!Array.isArray(latest.models) || latest.models.length < 100) throw new Error('Invalid model data');
-          return latest;
-        } catch (error) {
-          console.warn('Using bundled model snapshot', error);
-          const fallbackMod = await import('../../src/data.json');
-          return fallbackMod.default || fallbackMod;
-        }
-      })()
-    ]);
+    let loadedData;
+    try {
+      const response = await fetch('/api/data', { signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw new Error(`Data HTTP ${response.status}`);
+      const latest = await response.json();
+      if (!Array.isArray(latest.models) || latest.models.length < 100) throw new Error('Invalid model data');
+      loadedData = latest;
+    } catch (error) {
+      console.warn('Using bundled model snapshot', error);
+      const fallbackMod = await import('../../src/data.json');
+      loadedData = fallbackMod.default || fallbackMod;
+    }
 
-    Plotly = plotlyMod.default || plotlyMod;
     data = loadedData;
     searchData.value = data.models;
     updatedAt.value = data.retrievedAt;
     models = data.models.filter(canPlot);
     plottableModelsRef.value = models;
-    providers = [...new Set(models.map(m => m.creator))].sort();
 
     const params = new URLSearchParams(window.location.search);
     const urlView = params.get('view');
     if (urlView && ['1', '2', '3', '4'].includes(urlView)) {
       currentView.value = urlView;
-      orthoBlend = urlView === '4' ? 0 : 1;
     }
     const urlWeights = params.get('weights');
     if (urlWeights && ['all', 'open', 'proprietary'].includes(urlWeights)) {
@@ -1069,10 +642,35 @@ onMounted(async () => {
       paretoOnly.value = false;
     }
 
-    await Plotly.newPlot(chart.value, createTraces(), { ...getLayout(true), camera: viewCamera(currentView.value) }, config);
-    installProjectionHook();
+    const initialData = buildChartData();
+    chartInstance = createCanvas3DChart(chart.value, {
+      ...initialData,
+      palette: palette(),
+      camera: viewCamera(currentView.value),
+      orthoBlend: currentView.value === '4' ? 0 : 1,
+      view: currentView.value,
+      hiddenAxisIdx: planeViews[currentView.value]?.hiddenIdx ?? null,
+      dragMode: currentView.value === '4' ? 'orbit' : 'pan',
+      interactive: !searchOpen.value,
+      canInteract: () => !searchOpen.value,
+      onClick: (pt) => {
+        if (!pt) return;
+        fixedModelId.value = pt.id ?? null;
+        chartInstance?.setPinnedId(fixedModelId.value);
+        syncUrlState();
+      },
+      onDblClick: (pt) => {
+        if (pt) {
+          centerOnPoint({ x: pt.x, y: pt.y, z: pt.z }, pt.id);
+        }
+      },
+      onContextMenu: (pt) => {
+        if (pt?.id) {
+          hideModel(pt.id);
+        }
+      }
+    });
     ready = true;
-    syncSceneState(viewCamera(currentView.value), currentView.value);
 
     const urlModelKey = params.get('model');
     if (urlModelKey) {
@@ -1082,36 +680,6 @@ onMounted(async () => {
       }
     }
 
-    chart.value.on('plotly_hover', (eventData) => {
-      if (eventData?.points?.length) {
-        const p = eventData.points[0];
-        hoveredModelId = p.customdata;
-        const model = models.find(model => model.id === p.customdata);
-        hoveredPoint = model ? { x: model.intelligence, y: model.cost, z: model.timeSeconds / 60 } : null;
-      }
-    });
-
-    chart.value.on('plotly_unhover', () => {
-      hoveredModelId = null;
-      hoveredPoint = null;
-    });
-
-    chart.value.on('plotly_click', (eventData) => {
-      if (eventData?.points?.length) {
-        const p = eventData.points[0];
-        hoveredModelId = p.customdata;
-        const model = models.find(model => model.id === p.customdata);
-        fixedModelId.value = model?.id ?? null;
-        hoveredPoint = model ? { x: model.intelligence, y: model.cost, z: model.timeSeconds / 60 } : null;
-        syncUrlState();
-      }
-    });
-
-    chart.value.on('plotly_doubleclick', () => false);
-
-    chart.value.addEventListener('dblclick', handleDblClick);
-    chart.value.addEventListener('contextmenu', handleContextMenu);
-    chart.value.addEventListener('wheel', handleWheel, { passive: false });
     window.addEventListener('keydown', resetView);
     window.addEventListener('keydown', handleSearchKey);
     window.addEventListener('keydown', handleViewKey);
@@ -1122,23 +690,18 @@ onMounted(async () => {
 });
 
 function handleThemeChange() {
-  applySystemTheme().catch(console.error);
+  applySystemTheme();
 }
 
 onBeforeUnmount(() => {
-  cancelCameraAnimation();
   clearTimeout(copyTimer);
   themeMedia?.removeEventListener('change', handleThemeChange);
   ready = false;
   window.removeEventListener('keydown', resetView);
   window.removeEventListener('keydown', handleSearchKey);
   window.removeEventListener('keydown', handleViewKey);
-  if (chart.value) {
-    chart.value.removeEventListener('dblclick', handleDblClick);
-    chart.value.removeEventListener('contextmenu', handleContextMenu);
-    chart.value.removeEventListener('wheel', handleWheel);
-    Plotly?.purge(chart.value);
-  }
+  chartInstance?.destroy();
+  chartInstance = null;
 });
 </script>
 
@@ -1240,7 +803,7 @@ onBeforeUnmount(() => {
     <div v-if="activeFilterBanner" id="reset-tip" @click="resetAll()">
       {{ activeFilterBanner }} · <span class="action">Click to show all and reset view</span>
     </div>
-    <p v-if="failed" id="error" role="alert">Chart failed to load. Check that WebGL is enabled and refresh.</p>
+    <p v-if="failed" id="error" role="alert">Chart failed to load. Please refresh the page and try again.</p>
   </div>
 </template>
 
